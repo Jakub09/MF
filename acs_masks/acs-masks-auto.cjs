@@ -6303,13 +6303,13 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.BOOL = exports.STR = exports.NUM = void 0;
+exports.BOOL_MORE = exports.NUM_MORE = exports.BOOL = exports.STR = exports.NUM = void 0;
 exports.readStore = readStore;
 /**
  * CSV z joba ACMCSV -> kolumny liczb (bez obiektu na zbior). Znaczenie pol i laczenie rekordow jak w dataset.ts:
  * zbior wielowolumenowy = jeden wiersz (przestrzen zsumowana, atrybuty z najnizszego numeru wolumenu), komponenty
- * VSAM pod nazwa klastra (rekordy A), generacje GDG pod nazwa bez GnnnnVnn. Zapamietywane sa tylko kolumny
- * potrzebne do kryteriow.
+ * VSAM pod nazwa klastra (rekordy A), generacje GDG pod nazwa bez GnnnnVnn (z keepGds: pelna nazwa generacji).
+ * Zapamietywane sa tylko kolumny potrzebne do kryteriow.
  */
 const node_fs_1 = __importDefault(require("node:fs"));
 const auto_util_1 = require("./auto-util");
@@ -6318,6 +6318,9 @@ exports.NUM = ['allocTrk', 'usedTrk', 'freeTrk', 'allocKb', 'usedKb', 'extents',
     'blksize', 'ageDays', 'unrefDays'];
 exports.STR = ['dsn', 'hlq', 'llq', 'vol', 'dsorg', 'recfm', 'sc', 'mc', 'dc', 'sg', 'createJob'];
 exports.BOOL = ['sms', 'temp', 'pdse', 'gds', 'ef', 'vsam'];
+/** pola tylko dla stale-groups (stale.ts); nie ma ich w warunkach --scope / --when acs-masks-auto */
+exports.NUM_MORE = ['expDays'];
+exports.BOOL_MORE = ['catalog'];
 const COL = Object.fromEntries(dataset_1.DCOL_COLUMNS.map((c, i) => [c, i]));
 const NCOL = dataset_1.DCOL_COLUMNS.length;
 const TRACK_BYTES = 56664;
@@ -6325,20 +6328,22 @@ const CHUNK = 1 << 23;
 const HINT = '\n  (bajty binarne w CSV, np. NUL SOH: stara wersja joba ACMCSV - uruchom ACMCSV ponownie)';
 /** Atrybuty zbioru (z rekordu o najnizszym numerze wolumenu) -> kolumna CSV. */
 const ATTR_COLS = {
-    flag1: COL.FLAG1, flag3: COL.FLAG3, dsorg: COL.DSORG, recfm: COL.RECFM, lrecl: COL.LRECL, blksize: COL.BLKSZ,
-    created: COL.CREDT, lastRef: COL.LSTRF, vol: COL.VOLSER, sc: COL.SC, mc: COL.MC, dc: COL.DC, sg: COL.SG,
+    flag1: COL.FLAG1, flag2: COL.FLAG2, flag3: COL.FLAG3, dsorg: COL.DSORG, recfm: COL.RECFM, lrecl: COL.LRECL, blksize: COL.BLKSZ,
+    created: COL.CREDT, lastRef: COL.LSTRF, expires: COL.EXPDT, vol: COL.VOLSER, sc: COL.SC, mc: COL.MC, dc: COL.DC, sg: COL.SG,
     createJob: COL.CJOB,
 };
-const HEX_ATTR = new Set(['flag1', 'flag3', 'recfm']);
+const HEX_ATTR = new Set(['flag1', 'flag2', 'flag3', 'recfm']);
 const INT_ATTR = new Set(['lrecl', 'blksize']);
-const DATE_ATTR = new Set(['created', 'lastRef']);
+const DATE_ATTR = new Set(['created', 'lastRef', 'expires']);
 /** pole kryterium -> potrzebny atrybut (flag1 jest zawsze) */
 const NEEDS = {
     lrecl: 'lrecl', blksize: 'blksize', ageDays: 'created', unrefDays: 'lastRef', vol: 'vol', vols: 'vol',
     dsorg: 'dsorg', vsam: 'dsorg', recfm: 'recfm', sc: 'sc', mc: 'mc', dc: 'dc', sg: 'sg', createJob: 'createJob',
-    ef: 'flag3',
+    ef: 'flag3', expDays: 'expires', catalog: 'flag2',
 };
-function readStore(file, fields, tick = () => { }, today = new Date(), chunk = CHUNK) {
+/** EXPDT 1999365 i 1999366 = bez daty wygasniecia ("nigdy") */
+const NEVER = new Set([(0, dataset_1.julianToEpochDay)('1999365'), (0, dataset_1.julianToEpochDay)('1999366')]);
+function readStore(file, fields, tick = () => { }, today = new Date(), chunk = CHUNK, opt = {}) {
     const has = (...f) => f.some(x => fields.has(x));
     const wantUsed = has('usedKb', 'usedTrk', 'freeTrk');
     const wantExt = has('extents');
@@ -6659,7 +6664,7 @@ function readStore(file, fields, tick = () => { }, today = new Date(), chunk = C
     const f1 = at('flag1');
     const { pool, start, len } = names;
     const digit = (p) => pool[p] >= 48 && pool[p] <= 57;
-    for (let i = 0; i < rows; i++) {
+    for (let i = 0; i < rows && !opt.keepGds; i++) {
         if (!(f1[i] & 0x08) || len[i] < 10)
             continue;
         const p = start[i] + len[i] - 9;
@@ -6709,6 +6714,11 @@ function readStore(file, fields, tick = () => { }, today = new Date(), chunk = C
                 case 'blksize': return of('blksize');
                 case 'ageDays': return days('created');
                 case 'unrefDays': return days('lastRef');
+                case 'expDays': {
+                    // dni do wygasniecia (ujemne: juz wygasl); null - brak EXPDT; Infinity - "nigdy"
+                    const col = at('expires');
+                    return r => (col[r] < 0 ? null : NEVER.has(col[r]) ? Infinity : col[r] - todayDay);
+                }
             }
         },
         str(f) {
@@ -6744,6 +6754,7 @@ function readStore(file, fields, tick = () => { }, today = new Date(), chunk = C
                 case 'temp': return flag('flag1', 0x20);
                 case 'pdse': return flag('flag1', 0x10);
                 case 'gds': return flag('flag1', 0x08);
+                case 'catalog': return flag('flag2', 0x40);
                 case 'ef': return flag('flag3', 0x40);
                 case 'vsam': {
                     const d = dsorg();
@@ -6758,6 +6769,95 @@ function readStore(file, fields, tick = () => { }, today = new Date(), chunk = C
 }
 };
 
+// ==================== src/auto-conds.ts
+MODULES["./auto-conds"] = function (exports, require, module) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ArgError = void 0;
+exports.parseConds = parseConds;
+/**
+ * Warunki na zbiorach (--scope, --when): "allocTrk=315 usedTrk<=3 sg=SGEAV*". Wspolne dla acs-masks-auto (auto.ts)
+ * i stale-groups (stale.ts) - osobny modul, zeby stale.ts nie ciagnal calego auto.ts.
+ */
+const auto_read_1 = require("./auto-read");
+const mask_1 = require("./mask");
+/** Blad argumentu wywolania (komunikat bez stosu). */
+class ArgError extends Error {
+}
+exports.ArgError = ArgError;
+const isNum = (f) => auto_read_1.NUM.includes(f);
+const isBool = (f) => auto_read_1.BOOL.includes(f);
+/** "allocTrk=315 usedTrk<=3"; pole bez wartosci (brak daty) nie spelnia warunku. */
+function parseConds(text, opt) {
+    const list = text.trim().split(/\s+/).filter(Boolean).map((c) => {
+        const m = /^([A-Za-z]+)(<=|>=|!=|=|<|>)(.+)$/.exec(c);
+        if (!m)
+            throw new ArgError(`--${opt}: niepoprawny warunek "${c}" (np. allocTrk=315, bez spacji w srodku)`);
+        const [, name, op, value] = m;
+        const field = [...auto_read_1.NUM, ...auto_read_1.STR, ...auto_read_1.BOOL].find(f => f.toLowerCase() === name.toLowerCase());
+        if (!field)
+            throw new ArgError(`--${opt}: nieznane pole "${name}"`);
+        if (isNum(field)) {
+            const want = Number(value.replace(',', '.'));
+            if (!Number.isFinite(want))
+                throw new ArgError(`--${opt}: "${c}" - wartosc nie jest liczba`);
+            return { field, make: st => numTest(st.num(field), op, want) };
+        }
+        if (op !== '=' && op !== '!=')
+            throw new ArgError(`--${opt}: "${c}" - dla pola ${field} tylko = albo !=`);
+        const eq = op === '=';
+        if (isBool(field)) {
+            if (!/^(true|false)$/i.test(value))
+                throw new ArgError(`--${opt}: "${c}" - wartosc true albo false`);
+            const want = value.toLowerCase() === 'true';
+            return {
+                field,
+                make: st => {
+                    const get = st.bool(field);
+                    return r => (get(r) === want) === eq;
+                },
+            };
+        }
+        const mask = /[*%]/.test(value) ? (0, mask_1.parseMask)(value) : null;
+        const want = value.toUpperCase();
+        const ok = (v) => (mask ? (0, mask_1.matches)(mask, v.toUpperCase()) : v.toUpperCase() === want) === eq;
+        return { field, make: st => strTest(st, field, ok) };
+    });
+    return {
+        fields: list.map(c => c.field),
+        compile: st => {
+            const tests = list.map(c => c.make(st));
+            return r => {
+                for (let i = 0; i < tests.length; i++)
+                    if (!tests[i](r))
+                        return false;
+                return true;
+            };
+        },
+    };
+}
+function numTest(get, op, want) {
+    const cmp = {
+        '=': v => v === want, '!=': v => v !== want, '<': v => v < want, '<=': v => v <= want,
+        '>': v => v > want, '>=': v => v >= want,
+    };
+    const f = cmp[op];
+    return r => {
+        const v = get(r);
+        return v !== null && f(v);
+    };
+}
+function strTest(st, field, ok) {
+    const get = st.str(field);
+    const code = st.code(field);
+    if (!code)
+        return r => ok(get(r));
+    // pole o powtarzajacych sie wartosciach: kazda wartosc porownywana raz
+    const memo = [];
+    return r => memo[code(r)] ??= ok(get(r));
+}
+};
+
 // ==================== src/auto.ts
 MODULES["./auto"] = function (exports, require, module) {
 "use strict";
@@ -6765,8 +6865,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.OPTIONS = void 0;
-exports.parseConds = parseConds;
+exports.OPTIONS = exports.parseConds = exports.Conds = void 0;
 exports.parseHead = parseHead;
 exports.search = search;
 exports.check = check;
@@ -6899,6 +6998,9 @@ const auto_compact_1 = require("./auto-compact");
 const auto_mine_1 = require("./auto-mine");
 const auto_config_1 = require("./auto-config");
 const auto_quals_1 = require("./auto-quals");
+const auto_conds_1 = require("./auto-conds");
+Object.defineProperty(exports, "Conds", { enumerable: true, get: function () { return auto_conds_1.Conds; } });
+Object.defineProperty(exports, "parseConds", { enumerable: true, get: function () { return auto_conds_1.parseConds; } });
 const auto_read_1 = require("./auto-read");
 const auto_tree_1 = require("./auto-tree");
 const auto_util_1 = require("./auto-util");
@@ -6985,86 +7087,13 @@ Przyklady (DC = DCOLLECT.CSV; w pliku .bat kazdy % podwojnie, w PowerShell apost
   node acs-masks-auto.cjs DC --quals 3 --masks f.txt                               w zbiorach, ktorych lista nie obejmuje
   node acs-masks-auto.cjs DC --try "PROD+SYSOUT, LOGDAY, TMP*"                     te kombinacje i ich skrocenia
 `;
-class ArgError extends Error {
-}
-const isNum = (f) => auto_read_1.NUM.includes(f);
-const isBool = (f) => auto_read_1.BOOL.includes(f);
-/** "allocTrk=315 usedTrk<=3"; pole bez wartosci (brak daty) nie spelnia warunku. */
-function parseConds(text, opt) {
-    const list = text.trim().split(/\s+/).filter(Boolean).map((c) => {
-        const m = /^([A-Za-z]+)(<=|>=|!=|=|<|>)(.+)$/.exec(c);
-        if (!m)
-            throw new ArgError(`--${opt}: niepoprawny warunek "${c}" (np. allocTrk=315, bez spacji w srodku)`);
-        const [, name, op, value] = m;
-        const field = [...auto_read_1.NUM, ...auto_read_1.STR, ...auto_read_1.BOOL].find(f => f.toLowerCase() === name.toLowerCase());
-        if (!field)
-            throw new ArgError(`--${opt}: nieznane pole "${name}"`);
-        if (isNum(field)) {
-            const want = Number(value.replace(',', '.'));
-            if (!Number.isFinite(want))
-                throw new ArgError(`--${opt}: "${c}" - wartosc nie jest liczba`);
-            return { field, make: st => numTest(st.num(field), op, want) };
-        }
-        if (op !== '=' && op !== '!=')
-            throw new ArgError(`--${opt}: "${c}" - dla pola ${field} tylko = albo !=`);
-        const eq = op === '=';
-        if (isBool(field)) {
-            if (!/^(true|false)$/i.test(value))
-                throw new ArgError(`--${opt}: "${c}" - wartosc true albo false`);
-            const want = value.toLowerCase() === 'true';
-            return {
-                field,
-                make: st => {
-                    const get = st.bool(field);
-                    return r => (get(r) === want) === eq;
-                },
-            };
-        }
-        const mask = /[*%]/.test(value) ? (0, mask_1.parseMask)(value) : null;
-        const want = value.toUpperCase();
-        const ok = (v) => (mask ? (0, mask_1.matches)(mask, v.toUpperCase()) : v.toUpperCase() === want) === eq;
-        return { field, make: st => strTest(st, field, ok) };
-    });
-    return {
-        fields: list.map(c => c.field),
-        compile: st => {
-            const tests = list.map(c => c.make(st));
-            return r => {
-                for (let i = 0; i < tests.length; i++)
-                    if (!tests[i](r))
-                        return false;
-                return true;
-            };
-        },
-    };
-}
-function numTest(get, op, want) {
-    const cmp = {
-        '=': v => v === want, '!=': v => v !== want, '<': v => v < want, '<=': v => v <= want,
-        '>': v => v > want, '>=': v => v >= want,
-    };
-    const f = cmp[op];
-    return r => {
-        const v = get(r);
-        return v !== null && f(v);
-    };
-}
-function strTest(st, field, ok) {
-    const get = st.str(field);
-    const code = st.code(field);
-    if (!code)
-        return r => ok(get(r));
-    // pole o powtarzajacych sie wartosciach: kazda wartosc porownywana raz
-    const memo = [];
-    return r => memo[code(r)] ??= ok(get(r));
-}
 /** "ABC%.**" -> kwalifikatory, od ktorych zaczyna sie kazda maska: ['ABC%']. */
 function parseHead(text) {
     const { quals } = (0, mask_1.parseMask)(text);
     if (quals[quals.length - 1] === '**')
         quals.pop();
     if (quals.includes('**'))
-        throw new ArgError(`--prefix: "${text}" - ** tylko na koncu`);
+        throw new auto_conds_1.ArgError(`--prefix: "${text}" - ** tylko na koncu`);
     return quals;
 }
 /** Czy nazwa zaczyna sie od kwalifikatorow pasujacych kolejno do head (na bajtach: miliony nazw). */
@@ -7117,7 +7146,7 @@ function qualLike(m, buf, s, e) {
 function num(v, name, min, max, int) {
     const x = Number(v.replace(',', '.'));
     if (v.trim() === '' || !Number.isFinite(x) || x < min || x > max || (int && !Number.isInteger(x))) {
-        throw new ArgError(`--${name}: niepoprawna wartosc "${v}" (zakres ${min}-${max})`);
+        throw new auto_conds_1.ArgError(`--${name}: niepoprawna wartosc "${v}" (zakres ${min}-${max})`);
     }
     return x;
 }
@@ -7247,7 +7276,7 @@ function compact(file, scope, when, c, opt, bar, warn = () => { }) {
     const chosen = c.pick === null ? (0, auto_compact_1.defaultPoint)(points, DEFAULT_PART)
         : points.filter(p => p.include.length + p.exclude.length <= c.pick).pop() ?? null;
     if (points.length && !chosen)
-        throw new ArgError(`--pick: najmniejszy punkt ma masek: ${points[0].include.length + points[0].exclude.length}`);
+        throw new auto_conds_1.ArgError(`--pick: najmniejszy punkt ma masek: ${points[0].include.length + points[0].exclude.length}`);
     const list = chosen && (0, auto_check_1.checkMasks)(input, chosen.include, chosen.exclude, () => { });
     const verified = chosen && c.verify !== undefined ? verify(input, read(c.verify, 'Kryteria'), chosen.include, chosen.exclude) : null;
     return { result, minCount, chosen, list, verified, input };
@@ -7281,15 +7310,15 @@ function parseTarget(text) {
     for (const x of text.trim().split(/[\s,]+(?=[a-zA-Z])/).filter(Boolean)) {
         const m = /^(small|purity)=([0-9.,]+)(%?)$/i.exec(x);
         if (!m)
-            throw new ArgError(`--target: "${x}" - podaj small=PROCENT i purity=PROCENT, np. "small=90% purity=95%"`);
+            throw new auto_conds_1.ArgError(`--target: "${x}" - podaj small=PROCENT i purity=PROCENT, np. "small=90% purity=95%"`);
         const v = Number(m[2].replace(',', '.'));
         const part = m[3] || v > 1 ? v / 100 : v;
         if (!Number.isFinite(part) || part <= 0 || part > 1)
-            throw new ArgError(`--target: ${x} - zakres 0-100%`);
+            throw new auto_conds_1.ArgError(`--target: ${x} - zakres 0-100%`);
         g[m[1].toLowerCase()] = part;
     }
     if (g.small === undefined || g.purity === undefined)
-        throw new ArgError('--target: podaj oba cele, np. "small=90% purity=95%"');
+        throw new auto_conds_1.ArgError('--target: podaj oba cele, np. "small=90% purity=95%"');
     return g;
 }
 function targetReport(r, o, u = 'GB') {
@@ -7945,10 +7974,10 @@ function readNext(file) {
         return { name: 'MALE', lead: text.trim() ? `${text.trimEnd()}\n` : '', include: [], exclude: [], warnings: [] };
     const start = /(^|\s)(FILTLIST|INCLUDE\s*\()/i.exec(clean);
     if (!start || !/(^|\s)INCLUDE\s*\(/i.test(clean))
-        throw new ArgError(`--next: ${file} to nie FILTLIST z INCLUDE(...)`);
+        throw new auto_conds_1.ArgError(`--next: ${file} to nie FILTLIST z INCLUDE(...)`);
     const names = [...clean.matchAll(/(?:^|\s)FILTLIST\s+([^\s(]+)/gi)].map(m => m[1].toUpperCase());
     if (names.length > 1)
-        throw new ArgError(`--next: ${file} - jedna FILTLIST w pliku (jest ${names.length})`);
+        throw new auto_conds_1.ArgError(`--next: ${file} - jedna FILTLIST w pliku (jest ${names.length})`);
     const list = (0, auto_check_1.parseMaskList)(text, file);
     const at = start.index + start[1].length;
     const lead = text.slice(0, at).trimEnd();
@@ -7964,11 +7993,11 @@ function parseWeights(text) {
         const m = /^([a-z]+)=([0-9.,]+)$/i.exec(x);
         const k = m?.[1].toLowerCase();
         if (!m || !Object.hasOwn(auto_build_1.POINTS, k))
-            throw new ArgError(`--weights: "${x}" - dozwolone: ${Object.keys(auto_build_1.POINTS).join(' ')} (np. masks=1)`);
+            throw new auto_conds_1.ArgError(`--weights: "${x}" - dozwolone: ${Object.keys(auto_build_1.POINTS).join(' ')} (np. masks=1)`);
         w[k] = num(m[2], 'weights', 0, 1e6, false);
     }
     if (w.small === 0)
-        throw new ArgError('--weights: small musi byc wieksze od 0');
+        throw new auto_conds_1.ArgError('--weights: small musi byc wieksze od 0');
     return w;
 }
 /** "5%" -> 0.05; sama liczba tez znaczy procent */
@@ -7980,7 +8009,7 @@ function largeLimit(v) {
     if (m)
         return { kb: num(m[1], 'max-large', 0, 1e12, false) * UNITS[m[2].toUpperCase()][0] };
     if (!/^[0-9.,]+%?$/.test(v.trim()))
-        throw new ArgError(`--max-large: niepoprawna wartosc "${v}" (np. 5% albo 200GB)`);
+        throw new auto_conds_1.ArgError(`--max-large: niepoprawna wartosc "${v}" (np. 5% albo 200GB)`);
     return { part: num(v.trim().replace(/%$/, ''), 'max-large', 0, 10000, false) / 100 };
 }
 const text = { type: 'string' };
@@ -8029,8 +8058,8 @@ function main(argv, io = STDIO) {
             if (given.length === 0)
                 return 0;
         }
-        const scope = parseConds(o.scope, 'scope');
-        const when = parseConds(o.when, 'when');
+        const scope = (0, auto_conds_1.parseConds)(o.scope, 'scope');
+        const when = (0, auto_conds_1.parseConds)(o.when, 'when');
         const combos = o.quals !== undefined || o.try !== undefined;
         const opt = {
             minPurity: num(o['min-purity'] ?? (combos ? '0' : o.compact ? '0.5' : '0.95'), 'min-purity', 0, 1, false),
@@ -8041,7 +8070,7 @@ function main(argv, io = STDIO) {
         };
         const unit = o.unit.toUpperCase();
         if (!Object.hasOwn(UNITS, unit))
-            throw new ArgError(`--unit: "${o.unit}" - dozwolone: ${Object.keys(UNITS).join(' ')}`);
+            throw new auto_conds_1.ArgError(`--unit: "${o.unit}" - dozwolone: ${Object.keys(UNITS).join(' ')}`);
         const excludeMin = num(o['exclude-min'], 'exclude-min', 1, 1e9, true);
         const perMask = num(o['per-mask'], 'per-mask', 1, 1000, true);
         (0, testcase_1.memberNames)(o['test-prefix'], 0);
@@ -8056,69 +8085,69 @@ function main(argv, io = STDIO) {
         const onlyBuild = ['ask', 'what-if'].find(x => o[x]) ?? ['beam', 'rounds', 'log', 'next', 'target', 'weights'].find(x => o[x] !== undefined);
         const checked = o.check !== undefined;
         if (onlyBuild && !o.build && !(checked && onlyBuild === 'weights'))
-            throw new ArgError(`--${onlyBuild}: tylko z --build${onlyBuild === 'weights' ? ' albo --check' : ''}`);
+            throw new auto_conds_1.ArgError(`--${onlyBuild}: tylko z --build${onlyBuild === 'weights' ? ' albo --check' : ''}`);
         if (o.steps !== undefined && o.next === undefined)
-            throw new ArgError('--steps: tylko z --next');
+            throw new auto_conds_1.ArgError('--steps: tylko z --next');
         if (o.next !== undefined) {
             if (o.filtlist !== undefined)
-                throw new ArgError('--filtlist: nie z --next (maski trafiaja do pliku z --next)');
+                throw new auto_conds_1.ArgError('--filtlist: nie z --next (maski trafiaja do pliku z --next)');
             if (o['what-if'])
-                throw new ArgError('--what-if: nie z --next');
+                throw new auto_conds_1.ArgError('--what-if: nie z --next');
             if (o.rounds !== undefined)
-                throw new ArgError('--rounds: nie z --next (masek z listy skrypt nie zmienia)');
+                throw new auto_conds_1.ArgError('--rounds: nie z --next (masek z listy skrypt nie zmienia)');
             if (o.ask && o.steps !== undefined)
-                throw new ArgError('--steps: nie z --ask');
+                throw new auto_conds_1.ArgError('--steps: nie z --ask');
         }
         if (o.apply !== undefined && (!checked || (o.filtlist === undefined && o.tests === undefined)))
-            throw new ArgError('--apply: tylko z --check i --filtlist albo --tests');
+            throw new auto_conds_1.ArgError('--apply: tylko z --check i --filtlist albo --tests');
         if (checked) {
             const other = ['build', 'compact', 'exclude', 'any-start'].find(x => o[x])
                 ?? ['masks', 'quals', 'try', 'partial', 'top', 'pick', 'wild', 'min-count', 'exclude-gain', 'verify'].find(x => o[x] !== undefined);
             if (other)
-                throw new ArgError(`--${other}: nie z --check`);
+                throw new auto_conds_1.ArgError(`--${other}: nie z --check`);
         }
         else if (o.build) {
             const other = ['compact', 'exclude', 'any-start'].find(x => o[x])
                 ?? ['masks', 'quals', 'try', 'top', 'pick', 'wild', 'exclude-gain'].find(x => o[x] !== undefined);
             if (other)
-                throw new ArgError(`--${other}: nie z --build`);
+                throw new auto_conds_1.ArgError(`--${other}: nie z --build`);
             if (o.ask && o['what-if'])
-                throw new ArgError('--what-if: nie z --ask');
+                throw new auto_conds_1.ArgError('--what-if: nie z --ask');
         }
         else if (o.compact) {
             const other = o.exclude ? 'exclude' : ['masks', 'quals', 'try', 'partial', 'top'].find(x => o[x] !== undefined);
             if (other)
-                throw new ArgError(`--${other}: nie z --compact`);
+                throw new auto_conds_1.ArgError(`--${other}: nie z --compact`);
         }
         else {
             const lone = o['any-start'] ? 'any-start' : ['max-large', 'pick', 'verify'].find(x => o[x] !== undefined);
             if (lone)
-                throw new ArgError(`--${lone}: tylko z --compact${lone === 'max-large' || lone === 'verify' ? ' albo --build' : ''}${lone === 'max-large' ? ', --check' : ''}`);
+                throw new auto_conds_1.ArgError(`--${lone}: tylko z --compact${lone === 'max-large' || lone === 'verify' ? ' albo --build' : ''}${lone === 'max-large' ? ', --check' : ''}`);
             const ex = ['exclude-gain', 'exclude-loss'].find(x => o[x] !== undefined);
             if (ex && !o.exclude)
-                throw new ArgError(`--${ex}: tylko z --exclude, --compact${ex === 'exclude-loss' ? ', --build, --check' : ''}`);
+                throw new auto_conds_1.ArgError(`--${ex}: tylko z --exclude, --compact${ex === 'exclude-loss' ? ', --build, --check' : ''}`);
         }
         const partial = num(o.partial ?? '3', 'partial', 0, 7, true);
         if (partial === 1)
-            throw new ArgError('--partial: 2-7 albo 0 (tylko pelne kwalifikatory)');
+            throw new auto_conds_1.ArgError('--partial: 2-7 albo 0 (tylko pelne kwalifikatory)');
         if (!combos) {
             const lone = o.top !== undefined ? 'top' : o.partial !== undefined && !o.build ? 'partial' : null;
             if (lone)
-                throw new ArgError(`--${lone}: tylko z --quals albo --try${lone === 'partial' ? ' albo --build' : ''}`);
+                throw new auto_conds_1.ArgError(`--${lone}: tylko z --quals albo --try${lone === 'partial' ? ' albo --build' : ''}`);
             if (o.time !== undefined && !o.compact && !o.build && o.check === undefined)
-                throw new ArgError('--time: tylko z --quals, --compact, --build albo --check');
+                throw new auto_conds_1.ArgError('--time: tylko z --quals, --compact, --build albo --check');
         }
         else {
             const other = o.exclude ? 'exclude' : ['filtlist', 'tests'].find(x => o[x] !== undefined);
             if (other)
-                throw new ArgError(`--${other}: nie z --quals i --try (wybrane maski zapisz w pliku i podaj w --masks)`);
+                throw new auto_conds_1.ArgError(`--${other}: nie z --quals i --try (wybrane maski zapisz w pliku i podaj w --masks)`);
             const q = {
                 quals: o.quals === undefined ? null
                     : { maxQuals: num(o.quals, 'quals', 1, 4, true), top: num(o.top ?? '20', 'top', 1, 10000, true), seconds: num(o.time ?? '600', 'time', 1, 1e6, true) },
                 partial, tries: o.try === undefined ? [] : (0, auto_quals_1.parseTries)(o.try), masks: [], excludes: [],
             };
             if (o.try !== undefined && q.tries.length === 0)
-                throw new ArgError('--try: brak kombinacji');
+                throw new auto_conds_1.ArgError('--try: brak kombinacji');
             if (o.masks !== undefined) {
                 const list = (0, auto_check_1.parseMaskList)(node_fs_1.default.readFileSync(o.masks, 'latin1').replace(/^\xef\xbb\xbf/, ''), o.masks);
                 for (const w of list.warnings)
@@ -8183,7 +8212,7 @@ function main(argv, io = STDIO) {
             const fixes = [...r.result.safe, ...r.result.trade];
             const apply = o.apply === undefined || o.apply === 'safe' ? r.result.safe.length : o.apply === 'all' ? fixes.length : num(o.apply, 'apply', 0, 1e6, true);
             if (apply > fixes.length)
-                throw new ArgError(`--apply: propozycji jest ${fixes.length}`);
+                throw new auto_conds_1.ArgError(`--apply: propozycji jest ${fixes.length}`);
             io.out(`Zakres: ${o.scope}   kryterium: ${o.when}${opt.head.length ? `   poczatek nazw: ${opt.head.join('.')}` : ''}\n`);
             io.out(auditReport(r, o.check, lists, a, unit));
             if (o.filtlist !== undefined || o.tests !== undefined) {
@@ -8209,7 +8238,7 @@ function main(argv, io = STDIO) {
             if (o.target !== undefined) {
                 const other = o.ask ? 'ask' : o['what-if'] ? 'what-if' : ['next', 'rounds', 'verify', 'steps'].find(x => o[x] !== undefined);
                 if (other)
-                    throw new ArgError(`--${other}: nie z --target`);
+                    throw new auto_conds_1.ArgError(`--${other}: nie z --target`);
                 const goal = parseTarget(o.target);
                 const rungs = o['min-purity'] === undefined ? (0, auto_build_1.targetRungs)(goal.purity) : (0, auto_build_1.targetRungs)(goal.purity).filter(x => x >= opt.minPurity);
                 if (typeof own.weights === 'string' && /large=/i.test(own.weights))
@@ -8329,7 +8358,7 @@ function main(argv, io = STDIO) {
     catch (err) {
         bar?.abort();
         const e = err;
-        if (e instanceof ArgError || e instanceof dataset_1.CsvError || e instanceof mask_1.MaskError || e instanceof auto_check_1.MaskListError
+        if (e instanceof auto_conds_1.ArgError || e instanceof dataset_1.CsvError || e instanceof mask_1.MaskError || e instanceof auto_check_1.MaskListError
             || e instanceof testcase_1.TestCaseError || e instanceof auto_config_1.ConfigError) {
             io.err(`Blad: ${e.message}\n`);
         }

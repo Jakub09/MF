@@ -1,8 +1,8 @@
 /**
  * CSV z joba ACMCSV -> kolumny liczb (bez obiektu na zbior). Znaczenie pol i laczenie rekordow jak w dataset.ts:
  * zbior wielowolumenowy = jeden wiersz (przestrzen zsumowana, atrybuty z najnizszego numeru wolumenu), komponenty
- * VSAM pod nazwa klastra (rekordy A), generacje GDG pod nazwa bez GnnnnVnn. Zapamietywane sa tylko kolumny
- * potrzebne do kryteriow.
+ * VSAM pod nazwa klastra (rekordy A), generacje GDG pod nazwa bez GnnnnVnn (z keepGds: pelna nazwa generacji).
+ * Zapamietywane sa tylko kolumny potrzebne do kryteriow.
  */
 import fs from 'node:fs';
 import { grow, Interner, IntList, latin1, thousands, Tick } from './auto-util';
@@ -12,9 +12,12 @@ export const NUM = ['allocTrk', 'usedTrk', 'freeTrk', 'allocKb', 'usedKb', 'exte
     'blksize', 'ageDays', 'unrefDays'] as const;
 export const STR = ['dsn', 'hlq', 'llq', 'vol', 'dsorg', 'recfm', 'sc', 'mc', 'dc', 'sg', 'createJob'] as const;
 export const BOOL = ['sms', 'temp', 'pdse', 'gds', 'ef', 'vsam'] as const;
-export type NumField = (typeof NUM)[number];
+/** pola tylko dla stale-groups (stale.ts); nie ma ich w warunkach --scope / --when acs-masks-auto */
+export const NUM_MORE = ['expDays'] as const;
+export const BOOL_MORE = ['catalog'] as const;
+export type NumField = (typeof NUM)[number] | (typeof NUM_MORE)[number];
 export type StrField = (typeof STR)[number];
-export type BoolField = (typeof BOOL)[number];
+export type BoolField = (typeof BOOL)[number] | (typeof BOOL_MORE)[number];
 export type Field = NumField | StrField | BoolField;
 
 const COL = Object.fromEntries(DCOL_COLUMNS.map((c, i) => [c, i])) as Record<(typeof DCOL_COLUMNS)[number], number>;
@@ -25,20 +28,27 @@ const HINT = '\n  (bajty binarne w CSV, np. NUL SOH: stara wersja joba ACMCSV - 
 
 /** Atrybuty zbioru (z rekordu o najnizszym numerze wolumenu) -> kolumna CSV. */
 const ATTR_COLS = {
-    flag1: COL.FLAG1, flag3: COL.FLAG3, dsorg: COL.DSORG, recfm: COL.RECFM, lrecl: COL.LRECL, blksize: COL.BLKSZ,
-    created: COL.CREDT, lastRef: COL.LSTRF, vol: COL.VOLSER, sc: COL.SC, mc: COL.MC, dc: COL.DC, sg: COL.SG,
+    flag1: COL.FLAG1, flag2: COL.FLAG2, flag3: COL.FLAG3, dsorg: COL.DSORG, recfm: COL.RECFM, lrecl: COL.LRECL, blksize: COL.BLKSZ,
+    created: COL.CREDT, lastRef: COL.LSTRF, expires: COL.EXPDT, vol: COL.VOLSER, sc: COL.SC, mc: COL.MC, dc: COL.DC, sg: COL.SG,
     createJob: COL.CJOB,
 } as const;
 type Attr = keyof typeof ATTR_COLS;
-const HEX_ATTR = new Set<Attr>(['flag1', 'flag3', 'recfm']);
+const HEX_ATTR = new Set<Attr>(['flag1', 'flag2', 'flag3', 'recfm']);
 const INT_ATTR = new Set<Attr>(['lrecl', 'blksize']);
-const DATE_ATTR = new Set<Attr>(['created', 'lastRef']);
+const DATE_ATTR = new Set<Attr>(['created', 'lastRef', 'expires']);
 /** pole kryterium -> potrzebny atrybut (flag1 jest zawsze) */
 const NEEDS: Partial<Record<Field, Attr>> = {
     lrecl: 'lrecl', blksize: 'blksize', ageDays: 'created', unrefDays: 'lastRef', vol: 'vol', vols: 'vol',
     dsorg: 'dsorg', vsam: 'dsorg', recfm: 'recfm', sc: 'sc', mc: 'mc', dc: 'dc', sg: 'sg', createJob: 'createJob',
-    ef: 'flag3',
+    ef: 'flag3', expDays: 'expires', catalog: 'flag2',
 };
+/** EXPDT 1999365 i 1999366 = bez daty wygasniecia ("nigdy") */
+const NEVER = new Set([julianToEpochDay('1999365'), julianToEpochDay('1999366')]);
+
+export interface ReadOptions {
+    /** generacje GDG z pelna nazwa (GnnnnVnn), np. do listy zbiorow do usuniecia; domyslnie nazwa bez GnnnnVnn */
+    keepGds?: boolean;
+}
 
 export interface Store {
     /** liczba wierszy i zbiorow; dead[i] = 1: wiersz (komponent VSAM) dolaczony do klastra */
@@ -58,7 +68,7 @@ export interface Store {
 }
 
 export function readStore(file: string, fields: ReadonlySet<Field>, tick: Tick = () => {}, today = new Date(),
-    chunk = CHUNK): Store {
+    chunk = CHUNK, opt: ReadOptions = {}): Store {
     const has = (...f: Field[]) => f.some(x => fields.has(x));
     const wantUsed = has('usedKb', 'usedTrk', 'freeTrk');
     const wantExt = has('extents');
@@ -337,7 +347,7 @@ export function readStore(file: string, fields: ReadonlySet<Field>, tick: Tick =
     const f1 = at('flag1');
     const { pool, start, len } = names;
     const digit = (p: number) => pool[p] >= 48 && pool[p] <= 57;
-    for (let i = 0; i < rows; i++) {
+    for (let i = 0; i < rows && !opt.keepGds; i++) {
         if (!(f1[i] & 0x08) || len[i] < 10) continue;
         const p = start[i] + len[i] - 9;
         if (pool[p] === 46 && pool[p + 1] === 71 && digit(p + 2) && digit(p + 3) && digit(p + 4) && digit(p + 5)
@@ -384,6 +394,11 @@ export function readStore(file: string, fields: ReadonlySet<Field>, tick: Tick =
                 case 'blksize': return of('blksize');
                 case 'ageDays': return days('created');
                 case 'unrefDays': return days('lastRef');
+                case 'expDays': {
+                    // dni do wygasniecia (ujemne: juz wygasl); null - brak EXPDT; Infinity - "nigdy"
+                    const col = at('expires');
+                    return r => (col[r] < 0 ? null : NEVER.has(col[r]) ? Infinity : col[r] - todayDay);
+                }
             }
         },
         str(f) {
@@ -417,6 +432,7 @@ export function readStore(file: string, fields: ReadonlySet<Field>, tick: Tick =
                 case 'temp': return flag('flag1', 0x20);
                 case 'pdse': return flag('flag1', 0x10);
                 case 'gds': return flag('flag1', 0x08);
+                case 'catalog': return flag('flag2', 0x40);
                 case 'ef': return flag('flag3', 0x40);
                 case 'vsam': {
                     const d = dsorg();

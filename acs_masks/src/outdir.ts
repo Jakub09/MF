@@ -1,7 +1,7 @@
 /**
  * Katalogi wynikow. Domyslnie kazdy przebieg ma osobny podkatalog:
  *   <projekt>/out/<rodzaj>/<RRRR-MM-DD_GGMMSS>[-n]
- * rodzaj: maski (dobor masek), repr (reprezentanci i testy), sim (emulacja).
+ * rodzaj: maski (dobor masek), repr (reprezentanci i testy), sim (emulacja), stale (grupy nieuzywanych zbiorow).
  * Katalog bazowy zamiast <projekt>/out: zmienna srodowiska ACS_MASKS_OUT. Opcja --out wskazuje katalog wprost
  * (bez podkatalogu przebiegu).
  */
@@ -18,7 +18,7 @@ export function projectDir(start = __dirname): string {
 
 export const DEFAULT_OUT = path.join(projectDir(), 'out');
 
-export type RunKind = 'maski' | 'repr' | 'sim';
+export type RunKind = 'maski' | 'repr' | 'sim' | 'stale';
 
 const two = (n: number) => String(n).padStart(2, '0');
 
@@ -35,7 +35,7 @@ export function runDir(kind: RunKind, base = process.env.ACS_MASKS_OUT || DEFAUL
 }
 
 /** Plik wywolanie.txt w katalogu przebiegu: data, katalog biezacy, argumenty. */
-export function runInfo(cmd: string, argv: string[]): string {
+export function runInfo(cmd: string, argv: string[], prog = 'acs-masks'): string {
     const q = (a: string) => (/^[A-Za-z0-9_./:=,@%+-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`);
-    return [`data: ${new Date().toISOString()}`, `katalog: ${process.cwd()}`, `wywolanie: acs-masks ${[cmd, ...argv].filter(Boolean).map(q).join(' ')}`, ''].join('\n');
+    return [`data: ${new Date().toISOString()}`, `katalog: ${process.cwd()}`, `wywolanie: ${prog} ${[cmd, ...argv].filter(Boolean).map(q).join(' ')}`, ''].join('\n');
 }

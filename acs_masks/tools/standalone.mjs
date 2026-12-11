@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Szukanie masek wg kryteriow (src/auto.ts) jako jeden plik JS bez zaleznosci: acs-masks-auto.cjs.
- * Do uruchomienia wystarczy Node.js >= 18.3 (bez npm i bez node_modules).
+ * Skrypty jako jeden plik JS bez zaleznosci (do uruchomienia wystarczy Node.js >= 18.3, bez npm i node_modules):
+ *   auto  - szukanie masek wg kryteriow (src/auto.ts)            -> acs-masks-auto.cjs
+ *   stale - grupy nieuzywanych zbiorow do usuniecia (src/stale.ts) -> stale-groups.cjs
  *
- *   node tools/standalone.mjs [plik-wynikowy]
+ *   node tools/standalone.mjs [auto|stale] [plik-wynikowy]        (domyslnie auto)
  *
  * Plik jest generowany z src/ (komentarze zostaja) - nie edytowac recznie. Potrzebny TypeScript z devDependencies.
  */
@@ -14,7 +15,31 @@ import ts from 'typescript';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-export function buildStandalone() {
+/** modul wejsciowy (src/<entry>.ts), plik wynikowy i opis na poczatku pliku */
+export const TARGETS = {
+    auto: {
+        entry: 'auto',
+        file: 'acs-masks-auto.cjs',
+        head: [
+            '// Szukanie masek DSN wg kryteriow z CSV DCOLLECT (job ACMCSV). Jeden plik, bez npm; Node.js >= 18.3.',
+            '// WYGENEROWANE z src/ przez tools/standalone.mjs - nie edytowac recznie.',
+            '//   node acs-masks-auto.cjs DCOLLECT.CSV [opcje] - opis opcji: --help',
+        ],
+    },
+    stale: {
+        entry: 'stale',
+        file: 'stale-groups.cjs',
+        head: [
+            '// Grupy dawno nieuzywanych zbiorow z CSV DCOLLECT (job ACMCSV): raport i lista do usuniecia. Jeden plik, bez npm; Node.js >= 18.3.',
+            '// WYGENEROWANE z src/ przez tools/standalone.mjs stale - nie edytowac recznie.',
+            '//   node stale-groups.cjs DCOLLECT.CSV [opcje] - opis opcji: --help',
+        ],
+    },
+};
+
+export function buildStandalone(target = 'auto') {
+    const t = TARGETS[target];
+    if (!t) throw new Error(`nieznany skrypt "${target}" (dozwolone: ${Object.keys(TARGETS).join(' ')})`);
     const parts = [];
     const seen = new Set();
     const add = name => {
@@ -37,12 +62,10 @@ export function buildStandalone() {
         parts.push(`// ${'='.repeat(20)} src/${name}.ts\n`
             + `MODULES["./${name}"] = function (exports, require, module) {\n${code.trimEnd()}\n};\n`);
     };
-    add('auto');
+    add(t.entry);
     return [
         '#!/usr/bin/env node',
-        '// Szukanie masek DSN wg kryteriow z CSV DCOLLECT (job ACMCSV). Jeden plik, bez npm; Node.js >= 18.3.',
-        '// WYGENEROWANE z src/ przez tools/standalone.mjs - nie edytowac recznie.',
-        '//   node acs-masks-auto.cjs DCOLLECT.CSV [opcje] - opis opcji: --help',
+        ...t.head,
         'const MODULES = {};',
         'const LOADED = {};',
         'function load(name) {',
@@ -56,13 +79,15 @@ export function buildStandalone() {
         'load.main = require.main;',
         '',
         ...parts,
-        'module.exports = load("./auto");',
+        `module.exports = load("./${t.entry}");`,
         '',
     ].join('\n');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    const out = path.resolve(process.argv[2] ?? path.join(ROOT, 'acs-masks-auto.cjs'));
-    fs.writeFileSync(out, buildStandalone());
+    const args = process.argv.slice(2);
+    const target = Object.hasOwn(TARGETS, args[0] ?? '') ? args.shift() : 'auto';
+    const out = path.resolve(args[0] ?? path.join(ROOT, TARGETS[target].file));
+    fs.writeFileSync(out, buildStandalone(target));
     console.log(`Zapisano: ${out} (${Math.round(fs.statSync(out).size / 1024)} KB)`);
 }

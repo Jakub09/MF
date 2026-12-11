@@ -19,6 +19,7 @@
     "cli": "tsx src/cli.ts",
     "bundle": "node tools/pack.mjs",
     "standalone": "node tools/standalone.mjs",
+    "standalone:stale": "node tools/standalone.mjs stale",
     "lang:build": "npm --prefix ../../acs-vscode run build --silent"
   },
   "dependencies": {
