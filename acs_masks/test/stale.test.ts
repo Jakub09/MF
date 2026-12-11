@@ -167,6 +167,23 @@ describe('stale - grupy i kandydaci', () => {
         assert.equal(read(r.dir, 'raport.txt'), r.out);
     });
 
+    it('--expdt date i off', async () => {
+        const f = path.join(dir, 'D.CSV');
+        const has = (d: string, dsn: string) => read(d, 'kandydaci.txt').split('\n').includes(dsn);
+        const date = await run([f, '--today', TODAY, '--expdt', 'date']);
+        assert.ok(has(date.dir, 'KEEP.NEVER.EXP') && !has(date.dir, 'KEEP.FUTURE.EXP'));
+        assert.match(date.out, /^  EXPDT w przyszlosci\s+1 zbiorow/m);
+        assert.doesNotMatch(date.out, /EXPDT nigdy \(1999365\)\s+1 zbiorow/);
+        assert.match(date.out, /Pomijane wg EXPDT: tylko data w przyszlosci/);
+        const c = new Map(rows(date.dir, 'kandydaci.csv').map(x => [x[0], x]));
+        assert.equal(c.get('KEEP.NEVER.EXP')![6], 'nigdy');
+        const off = await run([f, '--today', TODAY, '--expdt', 'off']);
+        assert.ok(has(off.dir, 'KEEP.NEVER.EXP') && has(off.dir, 'KEEP.FUTURE.EXP'));
+        assert.doesNotMatch(off.out, /EXPDT w przyszlosci\s+1 zbiorow/);
+        const bad = await run([f, '--expdt', 'nie']);
+        assert.match(bad.err, /--expdt: "nie" - dozwolone: any, date, off/);
+    });
+
     it('--scope, --today, --unused, --digits all', async () => {
         const f = path.join(dir, 'D.CSV');
         const s = await run([f, '--today', TODAY, '--scope', 'sg=SGA*']);

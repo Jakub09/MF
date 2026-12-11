@@ -2850,7 +2850,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.OPTIONS = exports.recheckCsv = exports.candidatesTxt = void 0;
+exports.OPTIONS = exports.recheckCsv = exports.candidatesTxt = exports.EXPDT_MODES = void 0;
 exports.findStale = findStale;
 exports.staleReport = staleReport;
 exports.patternsCsv = patternsCsv;
@@ -2872,6 +2872,8 @@ exports.main = main;
  *   --scope "WARUNKI"  tylko te zbiory, np. "sg=SGA*" (warunki jak w acs-masks-auto)  (domyslnie wszystkie)
  *   --exclude PLIK     maski zbiorow pominietych (po jednej w linii, po przecinku albo FILTLIST)
  *   --digits all       wszystkie cyfry w nazwie na % (domyslnie tylko kwalifikatory z data / numerem i GnnnnVnn)
+ *   --expdt TRYB       pomijanie wg EXPDT: any - przyszla data i "nigdy" (domyslnie), date - tylko przyszla data
+ *                      ("nigdy" jak brak EXPDT), off - EXPDT nie pomija (usuniecie zbioru z EXPDT wymaga PURGE)
  *   --top N            ile wzorcow w raporcie                                     (domyslnie 20)
  *   --out KATALOG      katalog wynikow (domyslnie out/stale/RRRR-MM-DD_GGMMSS)
  *   --dry-run          sam raport na stdout, bez plikow
@@ -2882,7 +2884,7 @@ exports.main = main;
  *
  * Grupa = wzorzec nazwy (stale-pattern.ts) + dzien utworzenia (CREDT). Stan grupy: STARA - kazdy zbior nieuzywany,
  * MIESZANA - czesc nieuzywana, UZYWANA - zaden. Zawsze pominiete (z powodem w raporcie): SYS1.**, katalogi ICF,
- * VVDS, zbiory tymczasowe, EXPDT w przyszlosci albo "nigdy" (1999365 / 1999366), maski z --exclude.
+ * VVDS, zbiory tymczasowe, maski z --exclude; wg --expdt: EXPDT w przyszlosci albo "nigdy" (1999365 / 1999366).
  * Generacje GDG z pelna nazwa (GnnnnVnn), VSAM pod nazwa klastra, zbior wielowolumenowy raz.
  * Wyniki (separator ;): raport.txt, wzorce.csv, grupy.csv, kandydaci.csv, kandydaci.txt, wywolanie.txt.
  * Kod wyjscia: 0 - OK, 1 - blad.
@@ -2899,6 +2901,7 @@ const mask_1 = require("./mask");
 const outdir_1 = require("./outdir");
 const stale_pattern_1 = require("./stale-pattern");
 const STDIO = { out: t => process.stdout.write(t), err: t => process.stderr.write(t), tty: process.stderr.isTTY };
+exports.EXPDT_MODES = ['any', 'date', 'off'];
 const FIELDS = ['ageDays', 'unrefDays', 'expDays', 'sg', 'mc', 'vol', 'createJob', 'temp', 'catalog'];
 const MAX_EXAMPLES = 3;
 const MAX_LIST = 5;
@@ -2909,7 +2912,7 @@ function store(file, today, extra, bar) {
     return st;
 }
 /** Powod pominiecia zbioru albo null. */
-function skipReason(dsn, catalog, temp, exp, excludes) {
+function skipReason(dsn, catalog, temp, exp, excludes, expdt) {
     if (catalog)
         return 'katalog ICF';
     if (dsn.startsWith('SYS1.VVDS.'))
@@ -2918,9 +2921,11 @@ function skipReason(dsn, catalog, temp, exp, excludes) {
         return 'SYS1.**';
     if (temp)
         return 'zbior tymczasowy';
-    if (exp === Infinity)
-        return 'EXPDT nigdy (1999365)';
-    if (exp !== null && exp > 0)
+    if (exp === Infinity) {
+        if (expdt === 'any')
+            return 'EXPDT nigdy (1999365)';
+    }
+    else if (exp !== null && exp > 0 && expdt !== 'off')
         return 'EXPDT w przyszlosci';
     for (const m of excludes)
         if ((0, mask_1.matches)(m, dsn))
@@ -2963,7 +2968,7 @@ function findStale(file, o, bar) {
         }
         const dsn = st.names.text(r);
         const kb = st.allocKb[r];
-        const reason = skipReason(dsn, catalog(r), temp(r), exp(r), o.excludes);
+        const reason = skipReason(dsn, catalog(r), temp(r), exp(r), o.excludes, o.expdt ?? 'any');
         if (reason) {
             let s = skips.get(reason);
             if (!s)
@@ -3090,6 +3095,11 @@ const dateOr = (day, none = '') => (day === null ? none : (0, stale_pattern_1.da
 const range = (a, b) => (a === null || b === null ? '' : a === b ? String(a) : `${a}..${b}`);
 const dateRange = (a, b) => (a === null || b === null ? '' : a === b ? (0, stale_pattern_1.dayText)(a) : `${(0, stale_pattern_1.dayText)(a)}..${(0, stale_pattern_1.dayText)(b)}`);
 const expText = (e, today) => (e === null ? '' : e === Infinity ? 'nigdy' : (0, stale_pattern_1.dayText)(today + e));
+const EXPDT_TEXT = {
+    any: 'data w przyszlosci i "nigdy" (1999365 / 1999366)',
+    date: 'tylko data w przyszlosci; "nigdy" nie chroni (--expdt date) - usuniecie wymaga PURGE',
+    off: 'nic (--expdt off) - kandydaci moga miec EXPDT, usuniecie wymaga PURGE',
+};
 function head(i) {
     return [
         `Grupy nieuzywanych zbiorow: ${i.file}`,
@@ -3097,6 +3107,7 @@ function head(i) {
         `Nieuzywany: LSTRF co najmniej ${i.unused} dni temu; nigdy nieotwierany - utworzony co najmniej ${i.unused} dni temu`,
         `Zakres: ${i.scope ?? 'wszystkie zbiory'}${i.exclude ? `   pominiete maski: ${i.exclude}` : ''}`
             + `   wzorzec: ${i.digits === 'all' ? 'wszystkie cyfry na %' : 'cyfry na % w kwalifikatorach z data / numerem'}`,
+        `Pomijane wg EXPDT: ${EXPDT_TEXT[i.expdt ?? 'any']}`,
     ];
 }
 function staleReport(r, i) {
@@ -3255,7 +3266,8 @@ const recheckCsv = (rows) => ['dsn;stan;lstrf;gb',
 exports.recheckCsv = recheckCsv;
 // ---------------------------------------------------------------- wywolanie
 const USAGE = 'Uzycie: node stale-groups.cjs DCOLLECT.CSV [--unused 365] [--today RRRR-MM-DD] [--scope "sg=SGA*"]\n'
-    + '        [--exclude maski.txt] [--digits all] [--top 20] [--out KATALOG] [--dry-run]\n'
+    + '        [--exclude maski.txt] [--digits all] [--expdt any|date|off] [--top 20]\n'
+    + '        [--out KATALOG] [--dry-run]\n'
     + '   albo: node stale-groups.cjs NOWY.CSV --recheck kandydaci.txt [--since RRRR-MM-DD] [--unused 365] [--today RRRR-MM-DD]\n'
     + '         (kontrola listy tuz przed usunieciem: wynik kandydaci-ok.txt)\n';
 const HELP = USAGE + `
@@ -3264,7 +3276,9 @@ JOB12345, D20261211) i GnnnnVnn -> cyfry na % (D%%%%%%, G%%%%V%%); reszta doslow
 "Data danych" = data z kwalifikatora D + RRMMDD / RRRRMMDD (nie musi byc dniem utworzenia).
 Stan grupy: STARA - kazdy zbior nieuzywany od --unused dni (nigdy nieotwierany: utworzony --unused dni temu);
 MIESZANA - czesc; UZYWANA - zaden. Kandydaci do usuniecia = zbiory z grup STARA.
-Zawsze pominiete: SYS1.**, katalogi ICF, VVDS, zbiory tymczasowe, EXPDT w przyszlosci albo "nigdy", --exclude.
+Zawsze pominiete: SYS1.**, katalogi ICF, VVDS, zbiory tymczasowe, --exclude.
+Wg EXPDT (--expdt): any - data w przyszlosci i "nigdy" (domyslnie); date - tylko data w przyszlosci ("nigdy" jak
+brak EXPDT); off - EXPDT nie pomija. Kandydat z EXPDT (kolumna w kandydaci.csv) wymaga przy usuwaniu PURGE.
 Skrypt NICZEGO nie usuwa: job usuwajacy (np. z kandydaci.txt) pisze uzytkownik.
 
 Wyniki (out/stale/RRRR-MM-DD_GGMMSS albo --out; separator ;):
@@ -3281,12 +3295,13 @@ Przyklady (DC = DCOLLECT.CSV; w pliku .bat kazdy % podwojnie, w PowerShell apost
   node stale-groups.cjs DC --today 2026-12-11                                   wszystkie zbiory, nieuzywane od roku
   node stale-groups.cjs DC --today 2026-12-11 --scope "sg=SGA*" --unused 730    wybrane SG, nieuzywane od 2 lat
   node stale-groups.cjs DC --exclude nie-ruszac.txt --digits all                 bez masek z pliku, cyfry na %
+  node stale-groups.cjs DC --today 2026-12-11 --expdt date                      EXPDT "nigdy" nie chroni zbioru
   node stale-groups.cjs NOWY.CSV --today 2027-01-15 --recheck out/stale/.../kandydaci.csv
   node stale-groups.cjs NOWY.CSV --recheck kandydaci.txt --since 2026-12-11      lista .txt: data poprzedniego DCOLLECT
 `;
 const text = { type: 'string' };
 exports.OPTIONS = {
-    unused: text, today: text, scope: text, exclude: text, digits: text, top: text, out: { type: 'string', short: 'o' },
+    unused: text, today: text, scope: text, exclude: text, digits: text, expdt: text, top: text, out: { type: 'string', short: 'o' },
     recheck: text, since: text, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 };
 function int(v, name, min, max) {
@@ -3334,7 +3349,7 @@ function main(argv, io = STDIO) {
         };
         bar = new auto_util_1.Progress(o.recheck === undefined ? 2 : 1, io.err, io.tty ?? false, () => process.stderr.columns || 80);
         if (o.recheck !== undefined) {
-            const other = ['scope', 'exclude', 'digits', 'top'].find(k => o[k] !== undefined);
+            const other = ['scope', 'exclude', 'digits', 'expdt', 'top'].find(k => o[k] !== undefined);
             if (other)
                 throw new auto_conds_1.ArgError(`--${other}: nie z --recheck`);
             const list = parseList(node_fs_1.default.readFileSync(o.recheck, 'latin1'), o.recheck);
@@ -3357,12 +3372,15 @@ function main(argv, io = STDIO) {
         if (o.digits !== undefined && o.digits !== 'all' && o.digits !== 'dated')
             throw new auto_conds_1.ArgError(`--digits: "${o.digits}" - dozwolone: all, dated`);
         const digits = o.digits === 'all' ? 'all' : 'dated';
+        const expdt = (o.expdt ?? 'any');
+        if (!exports.EXPDT_MODES.includes(expdt))
+            throw new auto_conds_1.ArgError(`--expdt: "${o.expdt}" - dozwolone: ${exports.EXPDT_MODES.join(', ')}`);
         const excludes = o.exclude === undefined ? []
             : (0, auto_check_1.parseMaskList)(node_fs_1.default.readFileSync(o.exclude, 'latin1'), o.exclude).masks.map(m => (0, mask_1.parseMask)(m));
         const scope = o.scope === undefined ? null : (0, auto_conds_1.parseConds)(o.scope, 'scope');
         const top = int(o.top ?? '20', 'top', 1, 1e6);
-        const r = findStale(file, { unused, digits, scope, excludes, today }, bar);
-        const report = staleReport(r, { file, unused, today, todayGiven, scope: o.scope, exclude: o.exclude, digits, top });
+        const r = findStale(file, { unused, digits, scope, excludes, today, expdt }, bar);
+        const report = staleReport(r, { file, unused, today, todayGiven, scope: o.scope, exclude: o.exclude, digits, top, expdt });
         io.out(report);
         save({
             'raport.txt': report, 'wzorce.csv': patternsCsv(r), 'grupy.csv': groupsCsv(r),
